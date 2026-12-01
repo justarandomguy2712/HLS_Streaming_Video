@@ -47,6 +47,12 @@ class Settings:
     delete_after_verification: bool = True
     upload_chunk_bytes: int = 8 * 1024**2
     processing_concurrency: int = 1
+    enable_multiple_video_upload: bool = True
+    local_file_transfer_concurrency: int = 2
+    delete_segment_after_verification: bool = True
+    verify_cleanup_after_completion: bool = True
+    cleanup_max_retries: int = 5
+    cleanup_retry_delay_seconds: int = 3
     max_pending_segments: int = 32
     max_temp_bytes: int = 40 * 1024**3
     video_encoder: str = "auto"
@@ -194,6 +200,12 @@ def load_settings() -> Settings:
         delete_after_verification=read_bool("DELETE_LOCAL_AFTER_VERIFICATION", "true"),
         upload_chunk_bytes=read_integer("UPLOAD_CHUNK_SIZE_MB", "8", 1) * 1024**2,
         processing_concurrency=read_integer("VIDEO_PROCESSING_CONCURRENCY", "1", 1),
+        enable_multiple_video_upload=read_bool("ENABLE_MULTIPLE_VIDEO_UPLOAD", "true"),
+        local_file_transfer_concurrency=read_integer("LOCAL_FILE_TRANSFER_CONCURRENCY", "2", 1),
+        delete_segment_after_verification=read_bool("DELETE_SEGMENT_AFTER_VERIFICATION", "true"),
+        verify_cleanup_after_completion=read_bool("VERIFY_CLEANUP_AFTER_COMPLETION", "true"),
+        cleanup_max_retries=read_integer("CLEANUP_MAX_RETRIES", "5", 0),
+        cleanup_retry_delay_seconds=read_integer("CLEANUP_RETRY_DELAY_SECONDS", "3", 0),
         max_pending_segments=read_integer("MAX_PENDING_SEGMENTS", "32", 1),
         max_temp_bytes=local_limit,
         video_encoder=read_choice("VIDEO_ENCODER", "auto", {"auto", "libx264", "h264_nvenc"}),

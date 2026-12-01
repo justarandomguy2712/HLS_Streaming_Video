@@ -14,7 +14,8 @@ from typing import NotRequired, TypedDict
 from uuid import UUID
 
 from backend.config import Settings
-from backend.processing.ffmpeg import QualityError, require_disk_space, segment_to_hls, select_plan
+from backend.processing.ffmpeg import InsufficientDiskSpace, QualityError, require_disk_space, segment_to_hls, select_plan
+from backend.processing.local_cleanup import checked
 from backend.processing.ffprobe import probe_hls_codecs, probe_input
 
 
@@ -104,10 +105,13 @@ def write_metadata(directory: Path, metadata: dict, stop: Event) -> None:
         file.write("\n]}\n")
 
 
-def generate_hls(settings: Settings, video_id: UUID, stop: Event, report: Callable[[str], None], progress=None) -> str:
+def generate_hls(settings: Settings, video_id: UUID, stop: Event, report: Callable[[str], None], progress=None,
+                 *, spool_limit=None) -> str:
     source = settings.uploads_dir / f"{video_id}.mp4"
     target = settings.processing_dir / str(video_id)
     staging = settings.processing_dir / f".{video_id}.tmp"
+    checked(target)
+    checked(staging)
     if target.is_dir():
         # Có thể đã đổi tên thư mục xong trước khi SQLite kịp ghi ready.
         return probe_hls_codecs(settings.ffprobe_bin, target / "init.mp4")
@@ -115,12 +119,22 @@ def generate_hls(settings: Settings, video_id: UUID, stop: Event, report: Callab
         shutil.rmtree(staging)
 
     size = source.stat().st_size
-    require_disk_space(settings.processing_dir, settings.disk_reserve_bytes, size)
+    require_disk_space(settings.processing_dir, settings.disk_reserve_bytes,
+                       min(size, spool_limit) if spool_limit is not None else size)
     media = probe_input(settings.ffprobe_bin, source)
     if stop.is_set():
         raise InterruptedError("Worker đang dừng.")
     plan = select_plan(settings, source, media, stop)
     staging.mkdir()
+
+    def check_budget():
+        try:
+            used = sum(path.stat().st_size for path in staging.iterdir() if path.is_file())
+        except FileNotFoundError:
+            return  # FFmpeg có thể vừa đổi tên một segment .tmp.
+        if used > spool_limit:
+            raise InsufficientDiskSpace("Bản HLS batch vượt ngân sách đĩa của tác vụ.")
+
     try:
         while True:
             report(plan.note)
@@ -137,6 +151,7 @@ def generate_hls(settings: Settings, video_id: UUID, stop: Event, report: Callab
                 progress.begin(plan, media.duration_seconds)
             try:
                 segment_to_hls(settings, source, staging, media, stop, plan=plan,
+                               check=check_budget if spool_limit is not None else None,
                                progress=on_progress if progress else None)
                 break
             except subprocess.CalledProcessError as exc:
@@ -172,6 +187,8 @@ def generate_hls(settings: Settings, video_id: UUID, stop: Event, report: Callab
             stop,
         )
         require_disk_space(staging, settings.disk_reserve_bytes)
+        if spool_limit is not None:
+            check_budget()
         staging.rename(target)
     finally:
         if staging.is_dir():

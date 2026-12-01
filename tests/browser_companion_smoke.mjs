@@ -1,10 +1,11 @@
 import assert from "node:assert/strict";
 import { createRequire } from "node:module";
+import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 
 const require = createRequire(import.meta.url);
 const { chromium } = require(process.env.PHASE05_PLAYWRIGHT || "playwright");
-const [website, worker, local, source] = process.argv.slice(2);
+const [website, worker, local, source, scenario] = process.argv.slice(2);
 const publicPorts = [website, worker].map(url => `${new URL(url).host}=public`);
 const browser = await chromium.launch({ channel: "msedge", headless: true,
   args: [`--ip-address-space-overrides=${publicPorts.join(",")}`] });
@@ -35,12 +36,59 @@ try {
       try { snapshots.push(...(await response.json()).jobs); } catch { /* Navigation may abort polling. */ }
     }
   });
+  if (scenario === "play") {
+    await page.goto(website);
+    await page.locator("#username").fill("lab-viewer");
+    await page.locator("#password").fill("fixture-password");
+    await page.getByRole("button", {name: "Đăng nhập"}).click();
+    const library = page.getByRole("navigation").getByRole("button", {name: "Thư viện video", exact: true});
+    for (const title of ["restart-one", "restart-two", "extra-one", "extra-two", "extra-three",
+      "picker-1", "picker-2", "picker-3", "picker-4", "picker-5"]) {
+      await library.click();
+      await page.getByRole("button", {name: `Phát ${title}`, exact: true}).click();
+      const video = page.locator("#player-video");
+      await page.waitForFunction(() => {
+        const player = document.querySelector("video");
+        return player.currentTime > 0.2 && !player.paused;
+      });
+      await video.evaluate(player => { player.pause(); player.currentTime = 8; });
+      await page.waitForFunction(() => {
+        const player = document.querySelector("video");
+        return !player.seeking && player.readyState >= 2 && Math.abs(player.currentTime - 8) < 0.15;
+      });
+    }
+    assert.deepEqual(errors, []);
+    console.log("PASS User played and sought all ten videos after companion stopped and media was cleaned.");
+  } else {
   await login(page, website);
   // Cấp quyền cho origin kiểm thử như người dùng bấm Allow đã cấp quyền.
   await context.grantPermissions(["local-network-access"], {origin: website});
   await page.locator("#companion-connect").click();
   await page.locator("#companion-upload").waitFor();
   assert.equal(await page.locator("#companion-submit").isDisabled(), true);
+  if (scenario === "multiple") {
+    const buffer = await readFile(source);
+    const files = Array.from({length: 5}, (_, index) => ({
+      name: `picker-${index + 1}.mp4`, mimeType: "video/mp4", buffer,
+    }));
+    await page.locator("#companion-file").setInputFiles(files);
+    assert.ok(await page.locator("#companion-title").isDisabled());
+    await page.locator("#companion-file").evaluate(input => {
+      const dropped = new DataTransfer();
+      for (const file of input.files) dropped.items.add(file);
+      input.value = "";
+      input.dispatchEvent(new Event("change", {bubbles: true}));
+      document.getElementById("dropzone").dispatchEvent(new DragEvent("drop", {dataTransfer: dropped, bubbles: true}));
+    });
+    assert.ok(await page.locator("#companion-title").isDisabled());
+    await page.locator("#companion-submit").click();
+    for (const file of files) {
+      await page.locator("#companion-jobs article").filter({hasText: file.name.replace(".mp4", "")})
+        .getByText("Đã dọn tệp tạm", {exact: false}).waitFor({timeout: 90_000});
+    }
+    assert.deepEqual(errors, []);
+    console.log("PASS Edge selected and dropped five MP4 files and saw all five cleanup results.");
+  } else {
   await page.locator("#companion-file").setInputFiles(source);
   assert.equal(await page.locator("#companion-submit").isEnabled(), true);
   await page.locator("#companion-file").evaluate(input => {
@@ -83,6 +131,8 @@ try {
   await localPage.locator("#companion-jobs").getByText("Video trình duyệt", {exact: true}).waitFor();
   assert.deepEqual(errors, []);
   console.log("PASS Edge cross-origin LNA, file picker and drag-and-drop, progress counters, refresh, retry, library update and loopback UI.");
+  }
+  }
 } finally {
   await browser.close();
 }

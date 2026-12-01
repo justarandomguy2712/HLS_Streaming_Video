@@ -119,21 +119,19 @@
           <p id="companion-status" class="notice" role="status"></p>
           <form id="companion-upload" class="panel upload-panel" hidden>
             <fieldset id="companion-inputs">
-              <legend class="sr-only">Chọn hoặc thả tệp MP4 tại đây</legend>
+              <legend class="sr-only">Chọn hoặc thả các tệp MP4 tại đây</legend>
               <div id="dropzone" class="dropzone">
                 <span class="tile"><svg class="icon"><use href="#i-upload"/></svg></span>
                 <strong>Kéo và thả video MP4</strong>
-                <label class="button file-pick">Chọn tệp <input id="companion-file" type="file" accept=".mp4,video/mp4" aria-label="Tệp MP4"></label>
+                <label class="button file-pick">Chọn tệp <input id="companion-file" type="file" multiple accept=".mp4,video/mp4" aria-label="Tệp MP4"></label>
                 <p id="companion-file-info" class="muted" role="status"></p>
               </div>
               <div class="upload-fields">
-                <label class="field">Tiêu đề video<input id="companion-title" maxlength="200" placeholder="Tên tệp nếu bỏ trống"></label>
+                <label class="field">Tiêu đề khi gửi một video<input id="companion-title" maxlength="200" placeholder="Tên tệp nếu bỏ trống"></label>
                 <button id="companion-submit" class="button primary" type="submit" disabled>Upload &amp; Process</button>
               </div>
             </fieldset>
-            <label id="companion-transfer" class="progress-row" hidden><strong>Truyền MP4 tới Windows</strong>
-              <progress max="100"></progress> <span></span>
-            </label>
+            <div id="companion-transfer" class="processing-view" hidden></div>
           </form>
           <div id="processing-view" class="processing-view" hidden>
             <div class="section-heading"><h2>Tiến độ xử lý</h2></div>

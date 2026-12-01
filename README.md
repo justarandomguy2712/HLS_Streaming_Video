@@ -31,7 +31,7 @@ Sau khi triển khai Worker và bootstrap D1, điền `BROWSER_ADMIN_ORIGIN=http
 .\.venv\Scripts\python.exe -m backend.browser_companion
 ```
 
-Trên chính máy Windows đó, mở website Vercel, đăng nhập Admin, bấm **Kết nối companion Windows**, cho phép truy cập mạng cục bộ khi trình duyệt hỏi, rồi dùng **Upload & Process**. Nếu trình duyệt chặn kết nối, dùng **Mở companion cục bộ** theo [hướng dẫn upload](docs/FRONTEND_UPLOAD.md). Bạn có thể đóng tab sau khi Windows báo đã tiếp nhận MP4. Giữ tiến trình companion chạy để hoàn tất công bố và dọn tệp tạm. Công cụ CLI vẫn hỗ trợ thao tác từ PowerShell, lưu thêm nguồn và nhập các video cũ. [Hướng dẫn CLI](docs/LOCAL_PROCESSING.md)
+Trên chính máy Windows đó, mở website Vercel, đăng nhập Admin và bấm **Kết nối companion Windows**. Cho phép truy cập mạng cục bộ nếu trình duyệt hỏi. Chọn hoặc thả một nhóm MP4 rồi bấm **Upload & Process**. Mỗi video có trạng thái riêng. Bạn có thể thêm video trong khi nhóm trước đang xử lý và đóng tab sau khi Windows xác nhận đã nhận hết các tệp. Giữ companion chạy để hoàn tất công bố và dọn tệp tạm. Nếu trình duyệt chặn kết nối, dùng **Mở companion cục bộ**. [Hướng dẫn upload](docs/FRONTEND_UPLOAD.md) · [Hướng dẫn CLI](docs/LOCAL_PROCESSING.md)
 
 Cấu hình mặc định dùng AUTO, ưu tiên Stream Copy, giữ kích thước và FPS, giới hạn upload 50 GiB và để trống đĩa 10 GiB. Các giá trị có thể thay đổi trong `.env`. HLS segment mục tiêu 4 giây. NVENC có CPU fallback. Trình phát dùng H.264 fMP4 và AAC-LC khi có audio; khả năng giải mã phụ thuộc trình duyệt.
 

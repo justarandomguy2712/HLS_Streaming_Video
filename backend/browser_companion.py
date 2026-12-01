@@ -1,6 +1,7 @@
 """Companion HTTP cho Admin, chỉ lắng nghe loopback trên Windows."""
 
 import json
+from asyncio import Semaphore
 import logging
 import re
 import sys
@@ -20,8 +21,9 @@ from backend.config import PROJECT_ROOT, Settings, load_settings
 from backend.database import initialize_database, recover_processing
 from backend.local_processing import processing_lock
 from backend.processing.system_metrics import SystemMetrics
-from backend.services.browser_jobs import BrowserJobs
+from backend.services.browser_jobs import BrowserJobs, browser_job_id
 from backend.services.upload_service import UploadService
+from backend.services.temp_storage import TemporaryStorage
 from backend.storage.r2_storage import R2Storage
 from backend.worker_client import WorkerClient, WorkerError
 
@@ -51,13 +53,17 @@ def create_app(settings: Settings, *, port: int = PORT) -> FastAPI:
             client = WorkerClient(settings.worker_endpoint, settings.processing_service_token)
             storage = R2Storage(settings.r2)
             service = UploadService(settings, storage)
+            service.temporary_storage = TemporaryStorage(settings)
             jobs = BrowserJobs(service, client)
             try:
-                service.remove_abandoned_uploads()
+                jobs.inspect_leftovers()
                 app.state.upload_service = service
                 app.state.jobs = jobs
                 app.state.metrics = SystemMetrics(settings.enable_gpu_monitoring, settings.progress_update_interval_ms / 1000)
                 app.state.client = client
+                app.state.transfers = Semaphore(
+                    settings.local_file_transfer_concurrency if settings.enable_multiple_video_upload else 1
+                )
                 jobs.start()
                 try:
                     yield
@@ -101,7 +107,9 @@ def create_app(settings: Settings, *, port: int = PORT) -> FastAPI:
         metrics = request.app.state.metrics.snapshot() if any(
             job["phase"] in {"PROCESSING", "UPLOADING", "VERIFYING"} for job in jobs
         ) else {}
-        return {"jobs": jobs, "system": metrics, "interval_ms": settings.progress_update_interval_ms}
+        return {"jobs": jobs, "system": metrics, "interval_ms": settings.progress_update_interval_ms,
+                "multiple": settings.enable_multiple_video_upload,
+                "transfer_limit": settings.local_file_transfer_concurrency if settings.enable_multiple_video_upload else 1}
 
     @app.post("/api/companion/jobs", status_code=202)
     async def upload(
@@ -116,13 +124,21 @@ def create_app(settings: Settings, *, port: int = PORT) -> FastAPI:
                 raise ValueError
         except ValueError as exc:
             raise HTTPException(400, "Tiêu đề cần từ 1 đến 200 ký tự hợp lệ.") from exc
-        return await accept_mp4(request, x_filename, owner=owner, title=title)
+        async with request.app.state.transfers:
+            accepted = await accept_mp4(request, x_filename, owner=owner, title=title)
+        return {**accepted.model_dump(), "job_id": browser_job_id(accepted.id)}
 
     @app.post("/api/companion/jobs/{video_id}/retry", status_code=202)
     def retry(request: Request, video_id: UUID, owner: str = Depends(admin)):
-        if not request.app.state.jobs.retry(owner, str(video_id)):
+        if not request.app.state.jobs.change_queue(owner, str(video_id)):
             raise HTTPException(409, "Tác vụ này chưa thể thử lại.")
         return {"id": video_id, "status": "queued"}
+
+    @app.post("/api/companion/jobs/{video_id}/cancel")
+    def cancel(request: Request, video_id: UUID, owner: str = Depends(admin)):
+        if not request.app.state.jobs.change_queue(owner, str(video_id), cancel=True):
+            raise HTTPException(409, "Chỉ hủy được tác vụ đang chờ.")
+        return {"id": video_id, "status": "cancelled"}
 
     @app.get("/")
     def index():

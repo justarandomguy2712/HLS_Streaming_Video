@@ -1,5 +1,30 @@
 # Trạng thái dự án
 
+## Phase 11 · Upload đồng thời và xác minh dọn tệp tạm
+
+Ngày 01/12/2026. Admin có thể chọn, kéo thả và xếp thêm nhiều MP4 trong khi các video trước đang xử lý. Windows ghi luồng MP4 vào `data/uploads`. Mỗi video có Video ID, Job ID, thư mục xử lý và prefix lưu trữ riêng. FFmpeg chạy theo pool từ hàng đợi SQLite. Các tác vụ dùng chung pool upload/xác minh R2. Worker và D1 tiếp tục phục vụ phát video từ R2 khi companion đã dừng. Sơ đồ, cấu hình và cách đọc số liệu nằm trong [hướng dẫn upload](docs/FRONTEND_UPLOAD.md).
+
+| Tệp | Vai trò |
+| --- | --- |
+| `.env.example`, `backend/config.py` | Số tác vụ đồng thời, ngưỡng đĩa tạm, chính sách dọn và retry Windows. |
+| `backend/browser_companion.py`, `backend/services/browser_jobs.py` | Giới hạn truyền tệp, hàng đợi SQLite, định danh tác vụ, hủy/thử lại và khôi phục sau khởi động. |
+| `backend/services/temp_storage.py`, `backend/services/upload_service.py` | Dự phòng dung lượng cho luồng MP4 đang nhận và HLS đang xử lý. Lưu dữ liệu theo khối và dọn phần tạm thuộc tác vụ. |
+| `backend/processing/cloud_pipeline.py`, `backend/processing/hls_generator.py`, `backend/storage/r2_storage.py` | Giới hạn spool streaming/batch, upload qua pool dùng chung, kiểm dữ liệu và dọn segment đã xác minh. |
+| `backend/local_processing.py`, `backend/processing/local_cleanup.py`, `backend/services/job_progress.py` | Công bố danh mục, kiểm kê trước/sau dọn, retry khi Windows khóa tệp và theo dõi tiến độ theo từng tác vụ. |
+| `frontend/index.html`, `frontend/js/companion-upload.js`, `frontend/js/styles.css` | Chọn nhiều MP4, tiến độ truyền theo từng tệp, trạng thái và kết quả kiểm kê. |
+| `tests/browser_companion_smoke.py`, `tests/browser_companion_smoke.mjs` | Kiểm thử Windows, FFmpeg, NVENC, Edge, S3 mô phỏng, dọn tệp và phát/tua. |
+| `README.md`, `docs/FRONTEND_UPLOAD.md`, `PROJECT_STATE.md` | Hướng dẫn chạy, cấu hình và kết quả bàn giao. |
+
+Chạy từ thư mục dự án trên Windows.
+
+```powershell
+.\.venv\Scripts\python.exe -m backend.browser_companion
+```
+
+**Kết quả đã quan sát.** Kiểm thử request theo nhóm 2 và 3 tệp, chọn và thả 5 tệp bằng Edge, thêm MP4 khi 2 video đang xử lý và quan sát 4 tác vụ segment chồng nhau. Dừng companion giữa lúc upload đang chờ, rồi khởi động lại để hoàn tất. Kiểm tra từ chối nhận thêm tệp khi hết ngân sách tạm cấu hình và nhận lại khi chỗ được giải phóng. Companion báo và giữ một thư mục tạm có tên chưa xác định. Một MP4 lỗi FFprobe vẫn nằm riêng để xử lý lại. Thử khóa MP4 bằng Windows thật, sau khi nhả khóa companion dọn tiếp mà không upload lại segment. Một lần đo khi 5 video đã tiếp nhận và HLS đang chờ cho thấy 1.764.609 byte trong hai thư mục tạm. Trên 10 video hợp lệ, đã xóa 30 segment, còn 0, tổng kích thước tệp đã xóa là 4.774.540 byte. Sau cùng thư mục xử lý trống và thư mục upload còn mẫu lỗi 11 byte. Tài khoản User trên Edge phát và tua đủ 10 video sau khi tắt companion, dùng dữ liệu S3 mô phỏng. Hồi quy chế độ batch, CLI, Edge và Worker/D1 qua Miniflare đều đạt.
+
+Lần chạy NVENC có kiểm tra kéo thả ghi nhận đỉnh của các mẫu đo toàn hệ thống khoảng CPU 88%, RAM 10,32 GB, VRAM 887 MiB, NVIDIA Video Encode 10% và Decode 18%. Fixture 12 giây dùng để kiểm luồng. Giá trị mặc định `VIDEO_PROCESSING_CONCURRENCY=1` phù hợp để đo thêm với video thực tế. Các kiểm thử chạy trên Windows với S3 và danh mục mô phỏng, không phát sinh phí từ R2. Chưa xác minh Phase 11 trên R2/D1 production hoặc khi tắt hẳn máy Windows.
+
 ## Phase 10 · Giao diện Login, User và Admin
 
 Ngày 26/11/2026. Website dùng giao diện tối, điểm nhấn đỏ và nhận diện HLS Cloud. Login chung có nút hiện mật khẩu. Thư viện có lọc theo tiêu đề trên các trang đã tải, lưới video 16:9, metadata từ API và placeholder khi thiếu thumbnail. Player dùng điều khiển video gốc. Admin có các khu vực riêng cho video, upload và tài khoản. GPU được hiển thị khi tác vụ thực sự mã hóa bằng NVENC.

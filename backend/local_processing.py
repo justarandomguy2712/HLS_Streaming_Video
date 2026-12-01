@@ -92,7 +92,8 @@ def d1_state(client: WorkerClient, video_id: str) -> dict | None:
         raise
 
 
-def publish(service: UploadService, client: WorkerClient, row: dict, source: dict | None, on_cleanup=None) -> None:
+def publish(service: UploadService, client: WorkerClient, row: dict, source: dict | None, progress=None,
+            *, uploads=None) -> None:
     storage = service.storage
     video_id = row["id"]
     key = row["playlist_key"]
@@ -111,8 +112,12 @@ def publish(service: UploadService, client: WorkerClient, row: dict, source: dic
             local = service.settings.uploads_dir / f"{video_id}.mp4"
             if local.resolve() != local or not local.is_file():
                 raise ValueError("Thiếu bản MP4 tạm đã chọn lưu thêm. Chưa dọn dữ liệu retry.")
-            upload_verified(storage.client, prefix + "source.mp4", local, service.stop,
-                            source_size=row["original_size"], source_hash=row["source_sha256"])
+            args = (storage.client, prefix + "source.mp4", local, service.stop)
+            integrity = {"source_size": row["original_size"], "source_hash": row["source_sha256"]}
+            if uploads is None:
+                upload_verified(*args, **integrity)
+            else:
+                uploads.submit(upload_verified, *args, **integrity).result()
             archived = row["original_size"]
         payload = {name: row[name] for name in (
             "id", "title", "original_filename", "original_size", "processed_size",
@@ -125,12 +130,13 @@ def publish(service: UploadService, client: WorkerClient, row: dict, source: dic
             raise ValueError("D1 chưa xác nhận video READY.")
     finish_online_sync(service.settings.database_path, video_id, key, published=True)
     if row["cleanup_pending"]:
-        if on_cleanup:
-            on_cleanup()
-        service.cleanup_local(video_id, row["cleanup_pending"])
+        if progress:
+            progress.update(phase="CLEANING_UP", published=True)
+            progress.save_checkpoint()
+        service.cleanup_local(video_id, row["cleanup_pending"], progress)
 
 
-def run_video(service: UploadService, client: WorkerClient, video_id: str, progress=None) -> None:
+def run_video(service: UploadService, client: WorkerClient, video_id: str, progress=None, *, uploads=None) -> None:
     settings, storage = service.settings, service.storage
     announce = logger.info if progress else partial(print, flush=True)
     row = get_video(settings.database_path, video_id)
@@ -143,24 +149,28 @@ def run_video(service: UploadService, client: WorkerClient, video_id: str, progr
         if not claim_companion_video(settings.database_path, video_id, config.bucket_name, config.endpoint_url):
             raise ValueError("Không thể nhận tác vụ này.")
         announce(f"{video_id} · FFmpeg và xác minh R2")
-        with ThreadPoolExecutor(config.upload_concurrency) as uploads:
+        if uploads is not None:
             service.process_job(video_id, storage, uploads, progress)
+        else:
+            with ThreadPoolExecutor(config.upload_concurrency) as executor:
+                service.process_job(video_id, storage, executor, progress)
         row = get_video(settings.database_path, video_id)
         if row["status"] != "ready":
             raise ValueError(row["error"] or "Tác vụ chưa hoàn tất. Dùng resume để tiếp tục.")
     source = get_companion_source(settings.database_path, video_id)
     if progress:
         progress.media_ready(row)
+        progress.save_checkpoint()
     try:
-        publish(service, client, row, source,
-                (lambda: progress.update(phase="CLEANING_UP", cleanup="running")) if progress else None)
+        publish(service, client, row, source, progress, uploads=uploads)
     except (WorkerError, OSError, ValueError):
         announce(f"{video_id} · chưa hoàn tất công bố. Giữ dữ liệu tạm; thử lại.")
         raise
     updated = get_video(settings.database_path, video_id)
     if progress:
-        cleanup = "failed" if updated["cleanup_pending"] else ("done" if row["cleanup_pending"] else "none")
-        progress.update(phase="READY", cleanup=cleanup)
+        progress.update(phase="READY", published=True)
+        if not row["cleanup_pending"] and not progress.snapshot()["cleanup_audit"]:
+            progress.update(cleanup="CLEANUP_SKIPPED")
     announce(f"{video_id} · D1 READY" + (" · dọn tệp đang chờ" if updated["cleanup_pending"] else ""))
     if source and source["recycle_requested"]:
         print("Phát và tua trên website, xác nhận kiểm tra video, rồi chạy recycle-source nếu muốn xóa MP4 nguồn.")

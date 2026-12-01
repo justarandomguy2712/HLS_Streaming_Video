@@ -4,6 +4,8 @@ import argparse
 import hashlib
 import json
 import re
+from collections import deque
+from concurrent.futures import wait
 from dataclasses import asdict
 from contextlib import closing
 from pathlib import Path
@@ -72,7 +74,8 @@ class R2Storage:
             raise ValueError("SHA-256 của metadata trên R2 không khớp.")
         return json.loads(contents)
 
-    def publish(self, video_id: UUID, directory: Path, stop: Event, manifest: dict | None = None, progress=None) -> str:
+    def publish(self, video_id: UUID, directory: Path, stop: Event, manifest: dict | None = None, progress=None,
+                *, executor=None, pending_limit=32) -> str:
         metadata = directory / "metadata.json"
         playlist = directory / "playlist.m3u8"
         if manifest is None:
@@ -84,18 +87,42 @@ class R2Storage:
         init = manifest["init_segment"]
         if init["filename"] != "init.mp4":
             raise ValueError("Metadata HLS thiếu init.mp4.")
-        self.upload_segment(video_id, directory, init, stop, progress=progress)
-        for (index, name, duration), item in zip(
-            segments_from_playlist(playlist), manifest["segments"], strict=True
-        ):
-            if (item["sequence"] != index or item["filename"] != name
-                    or item["duration_seconds"] != float(duration)):
-                raise ValueError("Metadata và playlist HLS không khớp.")
-            self.upload_segment(video_id, directory, item, stop, progress=progress)
+        def segments():
+            yield init
+            for (index, name, duration), item in zip(
+                segments_from_playlist(playlist), manifest["segments"], strict=True
+            ):
+                if (item["sequence"] != index or item["filename"] != name
+                        or item["duration_seconds"] != float(duration)):
+                    raise ValueError("Metadata và playlist HLS không khớp.")
+                yield item
+
+        pending = deque()
+        try:
+            for item in segments():
+                if stop.is_set():
+                    raise InterruptedError("Worker đang dừng.")
+                args = (video_id, directory, item, stop)
+                if executor is None:
+                    self.upload_segment(*args, progress=progress)
+                else:
+                    pending.append(executor.submit(self.upload_segment, *args, progress=progress))
+                    if len(pending) >= pending_limit:
+                        pending.popleft().result()
+            while pending:
+                pending.popleft().result()
+        finally:
+            for future in pending:
+                future.cancel()
+            wait(pending)
 
         # Playlist là object cuối để mọi URI tương đối đã có dữ liệu xác minh được.
         for path in (metadata, playlist):
-            upload_verified(self.client, media_key(video_id, path.name), path, stop, progress=progress)
+            args = (self.client, media_key(video_id, path.name), path, stop)
+            if executor is None:
+                upload_verified(*args, progress=progress)
+            else:
+                executor.submit(upload_verified, *args, progress=progress).result()
         return media_key(video_id, playlist.name)
 
     def upload_segment(self, video_id: UUID, directory: Path, item: dict, stop: Event, *, progress=None) -> None:

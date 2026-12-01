@@ -219,6 +219,8 @@ input::placeholder { color: #949494; }
 #companion-system { margin-bottom: 10px; font-size: .84rem; }
 #companion-system:empty { display: none; }
 #companion-jobs { display: grid; gap: 12px; }
+#companion-transfer { display: grid; gap: 12px; }
+#companion-transfer .progress-row { overflow-wrap: anywhere; }
 .job-heading { display: flex; align-items: start; justify-content: space-between; gap: 11px; flex-wrap: wrap; }
 .job-heading h3 { min-width: 0; overflow-wrap: anywhere; }
 .job-summary { margin-top: 7px; color: var(--text-secondary); font-size: .86rem; overflow-wrap: anywhere; }

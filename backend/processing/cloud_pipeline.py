@@ -19,6 +19,7 @@ from backend.processing.ffmpeg import (
 )
 from backend.processing.ffprobe import probe_hls_codecs, probe_input
 from backend.processing.hls_generator import segments_from_playlist
+from backend.processing.local_cleanup import unlink_temporary
 from backend.storage.r2_uploader import upload_verified
 
 logger = logging.getLogger(__name__)
@@ -45,7 +46,7 @@ def write_receipt(path: Path, data: dict | str) -> None:
 class SegmentSink:
     """Nhận PUT tuần tự. Giữ tối đa N object đang nhận hoặc chờ xác minh."""
 
-    def __init__(self, settings, client, stage, prefix, executor: Executor, progress=None):
+    def __init__(self, settings, client, stage, prefix, executor: Executor, progress=None, spool_limit=None):
         self.settings = settings
         self.client = client
         self.stage = stage
@@ -64,7 +65,7 @@ class SegmentSink:
         self.sequence = 0
         self.playlist_received = Event()
         self.token = f"/{uuid4()}/"
-        self.limit = settings.max_temp_bytes // settings.processing_concurrency
+        self.limit = spool_limit if spool_limit is not None else settings.max_temp_bytes // settings.processing_concurrency
 
     def check(self):
         if self.error is not None:
@@ -82,25 +83,37 @@ class SegmentSink:
             self.peak = max(self.peak, self.bytes)
 
     def remove(self, path, size):
-        path.unlink()
+        try:
+            removed = unlink_temporary(path, self.settings, self.cancel)
+        except OSError:
+            logger.warning("Object đã xác minh, tệp tạm chưa xóa được: %s", path, exc_info=True)
+            return False
         with self.lock:
             self.bytes -= size
+        if removed and self.progress:
+            self.progress.early_delete(size, path.suffix == ".m4s")
+        return removed
 
     def upload(self, path, size):
         start = perf_counter()
         info = upload_verified(self.client, self.prefix + path.name, path, self.cancel,
                                progress=self.progress.upload if self.progress else None)
-        self.remove(path, size)
+        removed = self.settings.delete_segment_after_verification and self.remove(path, size)
         with self.lock:
             self.upload_seconds += perf_counter() - start
-        return {"filename": path.name, "size_bytes": info.size, "sha256": info.sha256}
+        return {"filename": path.name, "size_bytes": info.size, "sha256": info.sha256,
+                "local_deleted": removed}
 
     def collect(self, journal):
         filename, pending = self.pending[0]
+        while not wait((pending,), timeout=0.15).done:
+            if self.worker_stop.is_set() or self.cancel.is_set():
+                self.cancel.set()
+                raise InterruptedError("Worker đang dừng.")
         record = pending.result()
         self.pending.popleft()
         if filename == "init.mp4":
-            self.init = record
+            self.init = {key: value for key, value in record.items() if key != "local_deleted"}
         else:
             line = json.dumps(record) + "\n"
             self.reserve(len(line))
@@ -174,6 +187,7 @@ class SegmentSink:
             raise InterruptedError("Đã dừng pipeline HLS.")
 
     def run(self, settings, source, media, plan, stop, journal):
+        self.worker_stop = stop
         sink = self
 
         class Receiver(BaseHTTPRequestHandler):
@@ -277,6 +291,7 @@ def write_manifest(stage, media, source_size, identifier, sink, plan, stop):
             if stop.is_set():
                 raise InterruptedError("Worker đang dừng.")
             item = json.loads(raw)
+            item.pop("local_deleted", None)
             if item["filename"] != filename:
                 raise ValueError("Playlist tham chiếu segment chưa được xác minh.")
             if count:
@@ -295,7 +310,7 @@ def write_manifest(stage, media, source_size, identifier, sink, plan, stop):
     }
 
 
-def cloud_publish(settings, storage, identifier, stop, executor, report, progress=None):
+def cloud_publish(settings, storage, identifier, stop, executor, report, progress=None, *, spool_limit=None):
     start = perf_counter()
     stage = stage_path(settings, identifier)
     receipt = stage / "receipt.json"
@@ -307,10 +322,11 @@ def cloud_publish(settings, storage, identifier, stop, executor, report, progres
         if result["playlist_key"] != expected + playlist.name or result["r2_prefix"] != expected:
             raise ValueError("Receipt không khớp prefix HLS.")
         if progress:
+            progress.restore_early_cleanup(result.get("early_cleanup"))
             progress.update(phase="VERIFYING", ffmpeg_done=True, duration=result["duration"],
                             total_bytes=result["processed_size"], verification="running")
-        upload_verified(storage.client, result["playlist_key"], playlist, stop,
-                        progress=progress.upload if progress else None)
+        executor.submit(upload_verified, storage.client, result["playlist_key"], playlist, stop,
+                        progress=progress.upload if progress else None).result()
         return result
 
     source = settings.uploads_dir / f"{identifier}.mp4"
@@ -336,7 +352,7 @@ def cloud_publish(settings, storage, identifier, stop, executor, report, progres
         attempt = uuid4()
         write_receipt(marker, str(attempt))
         prefix = f"videos/{identifier}/{attempt}/"
-        sink = SegmentSink(settings, storage.client, stage, prefix, executor, progress)
+        sink = SegmentSink(settings, storage.client, stage, prefix, executor, progress, spool_limit)
         try:
             with (stage / "verified.jsonl").open("x", encoding="utf-8", newline="\n") as journal:
                 ffmpeg_seconds = sink.run(settings, source, media, plan, stop, journal)
@@ -350,10 +366,11 @@ def cloud_publish(settings, storage, identifier, stop, executor, report, progres
             logger.warning("FFmpeg %s thất bại, thử lại bằng %s: %s", plan.video, fallback.video, exc.stderr)
             plan = fallback
         except BaseException:
-            # MP4 tạm còn nguyên. Các segment dưới stage luôn có thể tái tạo.
-            for path in stage.iterdir():
-                if MEDIA_LINE.fullmatch(path.name) or path.name == "init.mp4":
-                    path.unlink(missing_ok=True)
+            # Companion giữ staging khi lỗi để có thể đối chiếu và retry.
+            if spool_limit is None:
+                for path in stage.iterdir():
+                    if MEDIA_LINE.fullmatch(path.name) or path.name == "init.mp4":
+                        path.unlink(missing_ok=True)
             raise
 
     result = write_manifest(stage, media, source_size, identifier, sink, plan, stop)
@@ -361,11 +378,11 @@ def cloud_publish(settings, storage, identifier, stop, executor, report, progres
     result["processed_size"] += playlist.stat().st_size + metadata.stat().st_size
     if progress:
         progress.update(total_bytes=result["processed_size"], duration=result["duration"])
-    upload_verified(storage.client, prefix + metadata.name, metadata, stop,
-                    progress=progress.upload if progress else None)
-    write_receipt(receipt, result)
-    upload_verified(storage.client, result["playlist_key"], playlist, stop,
-                    progress=progress.upload if progress else None)
+    executor.submit(upload_verified, storage.client, prefix + metadata.name, metadata, stop,
+                    progress=progress.upload if progress else None).result()
+    write_receipt(receipt, {**result, "early_cleanup": progress.snapshot()["early_cleanup"]} if progress else result)
+    executor.submit(upload_verified, storage.client, result["playlist_key"], playlist, stop,
+                    progress=progress.upload if progress else None).result()
     logger.info(
         "Phase07 id=%s encoder=%s segments=%d source_bytes=%d remote_bytes=%d "
         "peak_spool_bytes=%d ffmpeg_elapsed_s=%.3f upload_task_s=%.3f pipeline_s=%.3f",

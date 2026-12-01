@@ -1,11 +1,11 @@
 """Tiếp nhận MP4 theo luồng và điều phối worker dựa trên SQLite."""
 
 import errno
+from contextlib import nullcontext
 import hashlib
 import logging
 import msvcrt
 import os
-import shutil
 import sqlite3
 import subprocess
 from collections.abc import AsyncIterable
@@ -16,7 +16,7 @@ from threading import Event, Lock, Thread
 from typing import BinaryIO
 from uuid import UUID, uuid4
 
-from fastapi.concurrency import run_in_threadpool
+from fastapi.concurrency import contextmanager_in_threadpool, run_in_threadpool
 
 from backend.config import Settings
 from backend.database import (
@@ -24,16 +24,15 @@ from backend.database import (
     get_video, pending_cleanup, recover_processing, register_upload, set_processing_note,
     finish_online_sync, next_online_video,
 )
-from backend.processing.cloud_pipeline import cloud_publish, stage_path
+from backend.processing.cloud_pipeline import cloud_publish
 from backend.processing.ffmpeg import InsufficientDiskSpace, QualityError, require_disk_space
 from backend.processing.ffprobe import InvalidMP4
 from backend.processing.hls_generator import generate_hls, get_video_metadata, read_manifest
+from backend.processing.local_cleanup import CLEAN_HLS, CLEAN_MP4, cleanup_job
 from backend.storage.online_library import OnlineLibrary
-from backend.storage.r2_storage import R2Storage, remove_local_hls
+from backend.storage.r2_storage import R2Storage
 
 logger = logging.getLogger(__name__)
-CLEAN_HLS = 1
-CLEAN_MP4 = 2
 
 
 def flush_source(file: BinaryIO) -> None:
@@ -64,6 +63,7 @@ class UploadService:
         self.wakeup = Event()
         self.disk_write_lock = Lock()
         self.worker = Thread(target=self.run_worker, name="hls-worker")
+        self.temporary_storage = None
 
     def start(self) -> None:
         self.worker.start()
@@ -92,16 +92,23 @@ class UploadService:
         total = 0
         digest = hashlib.sha256()
         try:
-            with temporary.open("xb") as output:
-                async for chunk in chunks:
-                    if not chunk:
-                        continue
-                    total += len(chunk)
-                    if total > settings.max_upload_bytes:
-                        raise UploadTooLarge("Tệp vượt giới hạn dung lượng upload.")
-                    await run_in_threadpool(self.write_chunk, output, chunk)
-                    digest.update(chunk)
-                await run_in_threadpool(flush_source, output)
+            budget = self.temporary_storage if owner is not None else None
+            if budget and declared_size is None:
+                raise InvalidUpload("Cần khai báo kích thước MP4.")
+            reservation = budget.admit(video_id, declared_size) if budget else nullcontext()
+            async with contextmanager_in_threadpool(reservation):
+                with temporary.open("xb") as output:
+                    async for chunk in chunks:
+                        if not chunk:
+                            continue
+                        total += len(chunk)
+                        if total > settings.max_upload_bytes:
+                            raise UploadTooLarge("Tệp vượt giới hạn dung lượng upload.")
+                        if declared_size is not None and total > declared_size:
+                            raise InvalidUpload("Kích thước gửi vượt kích thước khai báo.")
+                        await run_in_threadpool(self.write_chunk, output, chunk, video_id if budget else None)
+                        digest.update(chunk)
+                    await run_in_threadpool(flush_source, output)
             if not total or (declared_size is not None and declared_size != total):
                 raise InvalidUpload("Request rỗng hoặc chưa đủ kích thước khai báo.")
             await run_in_threadpool(self.commit_upload, temporary, video_id, filename, total, digest.hexdigest(),
@@ -115,15 +122,18 @@ class UploadService:
         self.wakeup.set()
         return video_id
 
-    def write_chunk(self, output: BinaryIO, chunk: bytes) -> None:
+    def write_chunk(self, output: BinaryIO, chunk: bytes, reservation: str | None = None) -> None:
         size = self.settings.upload_chunk_bytes
         buffer = memoryview(chunk)
         for offset in range(0, len(buffer), size):
             block = buffer[offset:offset + size]
             with self.disk_write_lock:
                 require_disk_space(self.settings.uploads_dir, self.settings.disk_reserve_bytes, len(block))
-                output.write(block)
-                output.flush()
+                if reservation:
+                    self.temporary_storage.write(reservation, output, block)
+                else:
+                    output.write(block)
+                    output.flush()
 
     def commit_upload(
         self, temporary: Path, video_id: str, filename: str, total: int, source_sha256: str,
@@ -270,27 +280,14 @@ class UploadService:
                 continue
             backfill_metadata(path, row["id"], **metrics)
 
-    def cleanup_local(self, video_id: str, flags: int) -> None:
-        try:
-            identifier = UUID(video_id)
-            if str(identifier) != video_id:
-                raise ValueError("Mã video không hợp lệ.")
-            if flags & CLEAN_HLS:
-                stage = stage_path(self.settings, identifier)
-                if stage.exists():
-                    shutil.rmtree(stage)
-                root = self.settings.processing_dir
-                if root.resolve() != root:
-                    raise OSError("Thư mục xử lý không được là liên kết.")
-                remove_local_hls(root / video_id)
-            if flags & CLEAN_MP4:
-                source = self.settings.uploads_dir / f"{video_id}.mp4"
-                if source.resolve() != source or source.is_symlink():
-                    raise OSError("Tệp upload không được là liên kết.")
-                source.unlink(missing_ok=True)
+    def cleanup_local(self, video_id: str, flags: int, progress=None) -> None:
+        audit = cleanup_job(self.settings, video_id, flags, self.stop, progress)
+        if progress:
+            progress.finish_cleanup(audit)
+        if audit["status"] == "CLEANUP_COMPLETED":
             finish_cleanup(self.settings.database_path, video_id)
-        except (OSError, ValueError):
-            logger.exception("HLS đã xác minh trên R2, dọn tệp cục bộ còn chờ cho %s.", video_id)
+        if self.settings.verify_cleanup_after_completion or audit["status"] != "CLEANUP_COMPLETED":
+            logger.info("Kiểm kê cleanup video %s: %s", video_id, audit)
 
     def process_job(self, video_id: str, storage: R2Storage | None, executor, progress=None) -> None:
         path = self.settings.database_path
@@ -304,12 +301,14 @@ class UploadService:
             if str(identifier) != video_id:
                 raise ValueError("Mã video phải ở dạng UUID chuẩn.")
             directory = self.settings.processing_dir / video_id
+            spool_limit = self.temporary_storage.per_job if self.temporary_storage else None
             if storage and self.settings.stream_segments and not directory.exists():
-                result = cloud_publish(self.settings, storage, identifier, self.stop, executor, report, progress)
+                result = cloud_publish(self.settings, storage, identifier, self.stop, executor, report, progress,
+                                       spool_limit=spool_limit)
                 self.commit_publication(video_id, storage, result, streaming=True)
                 return
             processing_started = perf_counter()
-            codecs = generate_hls(self.settings, identifier, self.stop, report, progress)
+            codecs = generate_hls(self.settings, identifier, self.stop, report, progress, spool_limit=spool_limit)
             manifest = read_manifest(directory)
             metrics = get_video_metadata(manifest, identifier)
             metrics["processed_size"] = local_size(directory, manifest)
@@ -345,7 +344,8 @@ class UploadService:
                                 segments_created=metrics["segment_count"], total_bytes=metrics["processed_size"],
                                 encoder=manifest.get("encoder"))
             key = storage.publish(identifier, directory, self.stop, manifest,
-                                  progress=progress.upload if progress else None)
+                                  progress=progress.upload if progress else None,
+                                  executor=executor, pending_limit=self.settings.max_pending_segments)
         except InterruptedError:
             return
         except Exception:

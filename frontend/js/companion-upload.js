@@ -6,7 +6,7 @@ const PHASES = {
   QUEUED: "Đang chờ", ANALYZING: "Đang phân tích video", PROCESSING: "Đang xử lý FFmpeg",
   UPLOADING: "Đang upload lên R2", VERIFYING: "Đang xác minh dữ liệu",
   PUBLISHING: "Đang cập nhật danh sách video", CLEANING_UP: "Đang giải phóng ổ cứng",
-  READY: "Video đã sẵn sàng", FAILED: "Xử lý thất bại",
+  READY: "Video đã sẵn sàng", FAILED: "Xử lý thất bại", CANCELLED: "Đã hủy", TRANSFERRING: "Đang truyền MP4",
 };
 function size(value) {
   if (value >= 1e9) return `${(value / 1e9).toFixed(2)} GB`;
@@ -73,7 +73,10 @@ export function attachCompanion(reloadVideos) {
   const processingView = byId("processing-view");
   const cards = new Map();
   const published = new Set();
-  let access, file, timer, polling = false, pollAgain = false, sending = false, connected = false;
+  const pendingTransfers = [];
+  const transferCards = new Set();
+  let access, timer, polling = false, pollAgain = false, connected = false;
+  let selection = [], transferLimit = 1, activeTransfers = 0;
   const isLocal = location.origin === LOOPBACK;
   byId("companion-local").hidden = isLocal;
 
@@ -92,13 +95,13 @@ export function attachCompanion(reloadVideos) {
     }
   }
 
-  async function retry(id, button) {
+  async function jobAction(id, button, action) {
     const auth = access;
     button.disabled = true;
     try {
-      await request(`/api/companion/jobs/${id}/retry`, auth, "POST");
+      await request(`/api/companion/jobs/${id}/${action}`, auth, "POST");
       if (access === auth) {
-        notice(status, "Đã đưa tác vụ vào hàng đợi.");
+        notice(status, action === "retry" ? "Đã đưa tác vụ vào hàng đợi." : "Đã hủy tác vụ đang chờ.");
         void poll();
       }
     } catch (error) {
@@ -142,38 +145,65 @@ export function attachCompanion(reloadVideos) {
         button.className = "button";
         button.type = "button";
         button.textContent = "Thử lại";
-        button.addEventListener("click", () => void retry(job.id, button));
+        button.addEventListener("click", () => void jobAction(job.id, button, "retry"));
+        const cancel = document.createElement("button");
+        cancel.className = "button quiet";
+        cancel.type = "button";
+        cancel.textContent = "Hủy tác vụ đang chờ";
+        cancel.addEventListener("click", () => void jobAction(job.id, cancel, "cancel"));
+        const audit = document.createElement("p");
+        audit.className = "job-summary";
         heading.append(name, state);
         checks.append(verified, cleanup);
         bars.append(processing.row, uploading.row);
-        row.append(heading, details, checks, bars, error, button);
+        row.append(heading, details, checks, bars, audit, error, button, cancel);
         jobs.append(row);
-        cards.set(job.id, {row, name, state, details, checks, verified, cleanup, error, bars, processing, uploading, button});
+        cards.set(job.id, {row, name, state, details, checks, verified, cleanup, error,
+          bars, processing, uploading, button, cancel, audit});
       }
       const card = cards.get(job.id);
       card.name.textContent = job.title;
       const tone = job.phase === "READY" ? "success" : job.phase === "FAILED" ? "error" : "info";
       card.row.dataset.tone = tone;
       notice(card.state, PHASES[job.phase] ?? job.phase, tone);
-      const details = [job.mode?.toUpperCase(), job.encoder,
+      const details = [job.original_size != null && `MP4 ${size(job.original_size)}`,
+        job.input_received_bytes > 0 && "Windows đã nhận MP4 100%", job.mode?.toUpperCase(), job.encoder,
         job.hardware_decode && "giải mã CUDA",
         job.elapsed_seconds != null && `Đã chạy ${clock(job.elapsed_seconds)}`,
-        job.segments_created != null && `Segment tạo ${job.segments_created}, đã upload và xác minh ${job.segments_uploaded}`,
+        job.segments_created != null && `Segment tạo ${job.segments_created}, upload ${job.segments_uploaded}, xác minh ${job.segments_verified ?? job.segments_uploaded}`,
       ];
       card.details.textContent = details.filter(Boolean).join(" · ");
       card.details.hidden = !card.details.textContent;
       const verification = {running: "Đang kiểm tra SHA-256", verified: "Đã xác minh SHA-256",
         incomplete: "Xác minh chưa hoàn tất"}[job.verification];
-      const cleanupState = {running: "Đang dọn tệp tạm", done: "Đã dọn tệp tạm",
-        failed: "Dọn tệp tạm còn chờ"}[job.cleanup];
+      const cleanupState = {CLEANUP_PENDING: "Chờ dọn tệp tạm", CLEANUP_IN_PROGRESS: "Đang dọn tệp tạm",
+        CLEANUP_COMPLETED: "Đã dọn tệp tạm", CLEANUP_PARTIAL: "Dọn tệp tạm một phần",
+        CLEANUP_FAILED: "Dọn tệp tạm còn chờ", running: "Đang dọn tệp tạm",
+        CLEANUP_SKIPPED: "Không có tệp tạm cần dọn theo cấu hình",
+        done: "Đã dọn tệp tạm", failed: "Dọn tệp tạm còn chờ"}[job.cleanup];
+      const cleanupDone = ["CLEANUP_COMPLETED", "done"].includes(job.cleanup);
       notice(card.verified, verification ?? "", job.verification === "verified" ? "success" : "warning");
-      notice(card.cleanup, cleanupState ?? "", job.cleanup === "done" ? "success" : "warning");
+      notice(card.cleanup, cleanupState ?? "", cleanupDone ? "success" : "warning");
       card.verified.hidden = !verification;
       card.cleanup.hidden = !cleanupState;
       card.checks.hidden = !verification && !cleanupState;
       notice(card.error, job.error ?? "", "error");
-      card.button.hidden = job.phase !== "FAILED" && job.cleanup !== "failed";
-      card.bars.hidden = job.phase === "QUEUED" || job.phase === "ANALYZING";
+      const cleanupFailed = ["CLEANUP_PARTIAL", "CLEANUP_FAILED", "failed"].includes(job.cleanup);
+      card.button.hidden = !["FAILED", "CANCELLED"].includes(job.phase) && !cleanupFailed;
+      card.button.textContent = cleanupFailed && job.phase === "READY" ? "Thử dọn tệp lại" : "Thử lại";
+      card.cancel.hidden = job.phase !== "QUEUED";
+      card.bars.hidden = ["QUEUED", "ANALYZING", "CANCELLED"].includes(job.phase);
+      const result = job.cleanup_audit || {};
+      const early = job.early_cleanup || {};
+      card.audit.textContent = [
+        (early.files || result.checked_at) && `Đã xóa ${(early.segments || 0) + (result.segments_deleted || 0)} segment · Giải phóng ${size((early.bytes || 0) + (result.freed_bytes || 0))}`,
+        result.checked_at && `Còn ${result.remaining_segments} segment · ${size(result.remaining_bytes)} media/tệp tạm`,
+      ].filter(Boolean).join(" · ");
+      card.audit.hidden = !card.audit.textContent;
+      if (result.remaining?.length) {
+        const remaining = result.remaining.map(item => `${item.path} — ${item.reason}`).join(" · ");
+        notice(card.error, [job.error, remaining].filter(Boolean).join(" · "), "error");
+      }
       const processingEta = !job.ffmpeg_done && job.duration && job.speed
         ? clock((job.duration - job.media_seconds) / job.speed) : null;
       const uploadEta = job.total_bytes && job.bytes_per_second > 0 && job.transfer_bytes < job.total_bytes
@@ -189,7 +219,7 @@ export function attachCompanion(reloadVideos) {
           job.bytes_per_second != null && `${(job.bytes_per_second / 1e6).toFixed(2)} MB/s trung bình`,
           uploadEta && `ETA ${uploadEta}`,
         ].filter(Boolean).join(" · "));
-      if (job.phase === "READY" && !published.has(job.id)) {
+      if ((job.phase === "READY" || job.published) && !published.has(job.id)) {
         published.add(job.id);
         publication = true;
       }
@@ -212,11 +242,13 @@ export function attachCompanion(reloadVideos) {
       if (!connected) notice(status, "");
       connected = true;
       notice(connection, "Đã kết nối", "success");
+      input.multiple = data.multiple === true;
+      transferLimit = data.transfer_limit ?? 1;
       form.hidden = false;
       renderJobs(data.jobs);
       system.textContent = renderSystem(data.system, data.jobs.some(job => job.encoder === "h264_nvenc" &&
         job.phase === "PROCESSING" && !job.ffmpeg_done));
-      if (sending || data.jobs.some(job => !["READY", "FAILED"].includes(job.phase))) {
+      if (activeTransfers || data.jobs.some(job => !["READY", "FAILED", "CANCELLED"].includes(job.phase))) {
         timer = setTimeout(() => void poll(), Math.max(100, data.interval_ms));
       }
     } catch (error) {
@@ -237,56 +269,129 @@ export function attachCompanion(reloadVideos) {
     }
   }
 
-  function select(next) {
-    file = null;
-    if (next && /\.mp4$/i.test(next.name) && next.size) {
-      file = next;
-      info.textContent = `${file.name} · ${size(file.size)}`;
+  function select(files) {
+    const chosen = Array.from(files);
+    selection = chosen.filter(file => /\.mp4$/i.test(file.name) && file.size);
+    if (!input.multiple) selection = selection.slice(0, 1);
+    if (selection.length) {
+      info.textContent = selection.map(file => `${file.name} · ${size(file.size)}`).join(" | ");
     } else {
       info.textContent = "Chọn một tệp MP4 có dữ liệu.";
     }
-    submit.disabled = !file;
-    submit.textContent = "Upload & Process";
+    title.disabled = selection.length > 1;
+    submit.disabled = !selection.length;
   }
 
-  function send(auth) {
+  function send(auth, transferJob) {
+    const {file, title: sendTitle, line} = transferJob;
     return new Promise((resolve, reject) => {
       const xhr = new XMLHttpRequest();
+      transferJob.xhr = xhr;
       xhr.open("POST", LOOPBACK + "/api/companion/jobs");
       xhr.responseType = "json";
       xhr.setRequestHeader("Authorization", `Bearer ${auth.token}`);
       xhr.setRequestHeader("Content-Type", "video/mp4");
       xhr.setRequestHeader("X-Filename", encodeURIComponent(file.name));
-      xhr.setRequestHeader("X-Video-Title", encodeURIComponent(title.value.trim()));
-      const bar = transfer.querySelector("progress");
-      const text = transfer.querySelector("span");
-      bar.value = 0;
-      text.textContent = "";
-      transfer.hidden = false;
+      xhr.setRequestHeader("X-Video-Title", encodeURIComponent(sendTitle));
+      renderProgress(line, 0, PHASES.TRANSFERRING);
       const abort = () => xhr.abort();
       auth.abort.signal.addEventListener("abort", abort, {once: true});
       xhr.upload.onprogress = event => {
         const percent = percentage(event.loaded, file.size);
-        bar.value = percent;
-        text.textContent = `${percent.toFixed(1)}% · ${size(event.loaded)} / ${size(file.size)}`;
+        renderProgress(line, percent, `· ${size(event.loaded)} / ${size(file.size)}`);
       };
       xhr.onload = () => xhr.status === 202 ? resolve(xhr.response) :
         reject(new Error(xhr.response?.detail || `HTTP ${xhr.status}`));
       xhr.onerror = () => reject(new Error("Gửi MP4 thất bại. Kiểm tra kết nối hoặc quyền mạng cục bộ."));
       xhr.onabort = () => reject(new DOMException("Đã hủy gửi MP4.", "AbortError"));
-      xhr.onloadend = () => auth.abort.signal.removeEventListener("abort", abort);
+      xhr.onloadend = () => {
+        auth.abort.signal.removeEventListener("abort", abort);
+        transferJob.xhr = null;
+      };
       xhr.send(file);
     });
+  }
+
+  async function uploadOne(entry, auth) {
+    activeTransfers++;
+    entry.row.dataset.phase = "TRANSFERRING";
+    try {
+      await send(auth, entry);
+      if (auth !== access) return;
+      entry.row.dataset.phase = "ACCEPTED";
+      renderProgress(entry.line, 100, "· Windows đã tiếp nhận MP4");
+      entry.cancel.hidden = true;
+      entry.file = null;
+      void poll();
+    } catch (error) {
+      if (auth !== access) return;
+      entry.row.dataset.phase = error.name === "AbortError" ? "CANCELLED" : "FAILED";
+      renderProgress(entry.line, entry.line.bar.value, `· ${error.message}`);
+      entry.cancel.hidden = true;
+      entry.retry.hidden = false;
+    } finally {
+      if (auth === access) {
+        activeTransfers--;
+        startTransfers();
+      }
+    }
+  }
+
+  function startTransfers() {
+    while (access && activeTransfers < transferLimit && pendingTransfers.length) {
+      void uploadOne(pendingTransfers.shift(), access);
+    }
+  }
+
+  function enqueue(file, sendTitle) {
+    const row = document.createElement("article");
+    row.className = "panel job-card";
+    const line = progressLine(`${file.name} · ${size(file.size)} · Truyền MP4`);
+    const retry = document.createElement("button");
+    const cancel = document.createElement("button");
+    retry.type = cancel.type = "button";
+    retry.className = "button";
+    cancel.className = "button quiet";
+    retry.textContent = "Thử gửi lại";
+    cancel.textContent = "Hủy truyền";
+    const entry = {file, title: sendTitle, row, line, retry, cancel};
+    const queue = () => {
+      row.dataset.phase = "QUEUED";
+      retry.hidden = true;
+      cancel.hidden = false;
+      renderProgress(line, 0, "· Đang chờ truyền");
+      pendingTransfers.push(entry);
+      startTransfers();
+    };
+    retry.addEventListener("click", queue);
+    cancel.addEventListener("click", () => {
+      if (entry.xhr) {
+        entry.xhr.abort();
+        return;
+      }
+      const index = pendingTransfers.indexOf(entry);
+      if (index < 0) return;
+      pendingTransfers.splice(index, 1);
+      row.dataset.phase = "CANCELLED";
+      renderProgress(line, 0, "· Đã hủy");
+      cancel.hidden = true;
+      retry.hidden = false;
+    });
+    row.append(line.row, retry, cancel);
+    transfer.append(row);
+    transferCards.add(entry);
+    transfer.hidden = false;
+    queue();
   }
 
   connectButton.addEventListener("click", () => {
     if (!connected) notice(connection, "Đang kết nối…", "info");
     void poll();
   });
-  input.addEventListener("change", () => select(input.files[0]));
+  input.addEventListener("change", () => select(input.files));
   fields.addEventListener("dragover", event => {
     event.preventDefault();
-    if (!sending && dropzone.contains(event.target)) dropzone.classList.add("is-dragging");
+    if (dropzone.contains(event.target)) dropzone.classList.add("is-dragging");
   });
   dropzone.addEventListener("dragleave", event => {
     if (!dropzone.contains(event.relatedTarget)) dropzone.classList.remove("is-dragging");
@@ -294,29 +399,23 @@ export function attachCompanion(reloadVideos) {
   fields.addEventListener("drop", event => {
     event.preventDefault();
     dropzone.classList.remove("is-dragging");
-    if (!sending) select(event.dataTransfer.files.length === 1 ? event.dataTransfer.files[0] : null);
+    select(event.dataTransfer.files);
   });
-  form.addEventListener("submit", async event => {
+  form.addEventListener("submit", event => {
     event.preventDefault();
-    if (sending || !file || !access) return;
-    const auth = access;
-    sending = fields.disabled = true;
-    notice(status, "Đang truyền MP4 tới Windows…");
-    try {
-      const result = await send(auth);
-      if (auth !== access) return;
-      notice(status, `Windows đã tiếp nhận MP4 · ${result.id}`, "success");
-      form.reset();
-      select(null);
-      info.textContent = "";
-      void poll();
-    } catch (error) {
-      if (auth !== access) return;
-      notice(status, error.message, "error");
-      submit.textContent = "Thử gửi lại";
-    } finally {
-      if (auth === access) sending = fields.disabled = false;
+    if (!selection.length || !access) return;
+    for (const entry of transferCards) {
+      if (entry.file === null) {
+        entry.row.remove();
+        transferCards.delete(entry);
+      }
     }
+    const sendTitle = selection.length === 1 ? title.value.trim() : "";
+    for (const file of selection) enqueue(file, sendTitle);
+    notice(status, `Đã thêm ${selection.length} video vào hàng đợi truyền.`);
+    form.reset();
+    select([]);
+    info.textContent = "";
   });
 
   return {
@@ -334,12 +433,16 @@ export function attachCompanion(reloadVideos) {
       }
     },
     reset() {
-      access = file = null;
+      access = null;
+      activeTransfers = 0;
+      pendingTransfers.length = 0;
+      transferCards.clear();
       clearTimeout(timer);
-      connected = polling = pollAgain = sending = fields.disabled = false;
+      connected = polling = pollAgain = false;
       form.hidden = transfer.hidden = true;
       form.reset();
-      submit.disabled = true;
+      select([]);
+      transfer.replaceChildren();
       notice(connection, "Chưa kết nối");
       notice(status, "");
       info.textContent = system.textContent = "";
